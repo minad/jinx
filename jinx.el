@@ -304,7 +304,8 @@ of a buffer.  Write a custom predicate instead, see `jinx--predicates'."
   (list #'jinx--face-excluded-p
         #'jinx--regexp-excluded-p
         #'jinx--property-excluded-p
-        #'jinx--word-valid-p)
+        #'jinx--word-valid-p
+        #'jinx--affixed-valid-p)
   "Predicate functions called at point with argument START.
 Predicate should return t if the word before point is valid.
 Predicate may return a position to skip forward.")
@@ -328,6 +329,9 @@ Predicate may return a position to skip forward.")
     (modify-syntax-entry '(#x1ee00 . #x1fbff) "_" st)  ;; Arabic Math. - Legacy Computing
     st)
   "Syntax table used during checking.")
+
+(defconst jinx--hyphens '(?- ?‐ ?‑)
+  "Hyphen-minus, hyphen and non-breaking hyphen.")
 
 (defvar jinx--select-keys
   "123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -435,6 +439,23 @@ WORD can also be a position."
                                    (string-match-p "\\`[[:lower:]]+\\'" w)))))
       (cl-loop for dict in jinx--dicts
                thereis (jinx--mod-check dict word))))
+
+(defun jinx--affixed-valid-p (start)
+  "Return non-nil if the word before point is valid with adjacent punctuation.
+The word starts at START and the punctuation is a period or a hyphen.
+Dictionaries contain abbreviations like \"etc.\" and parts of elided
+compound words like the German \"Übungs-\" in \"Übungs- und
+Prüfungsaufgaben\"."
+  (let ((word (buffer-substring-no-properties start (point)))
+        (after (char-after)))
+    (or (and (eq after ?.) (jinx--word-valid-p (concat word ".")))
+        ;; Runs of hyphens are dashes
+        (and (memq after jinx--hyphens)
+             (not (memq (char-after (1+ (point))) jinx--hyphens))
+             (jinx--word-valid-p (concat word "-")))
+        (and (memq (char-before start) jinx--hyphens)
+             (not (memq (char-before (1- start)) jinx--hyphens))
+             (jinx--word-valid-p (concat "-" word))))))
 
 ;;;; Internal functions
 
