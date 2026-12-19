@@ -4,6 +4,9 @@
 
 * Development
 
+- Words with inner punctuation such as "Ph.D.", "well-known" or "os.path" are
+  now checked against the dictionary first as a whole and then each part
+  individually.
 - A word next to a period or hyphen is also valid if the dictionary contains it
   with that character attached, e.g., abbreviations like "etc." or elided
   compound words like the German "Übungs-" in "Übungs- und Prüfungsaufgaben".
