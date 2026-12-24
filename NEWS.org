@@ -2,6 +2,15 @@
 #+author: Daniel Mendler
 #+language: en
 
+* Development
+
+- Words with inner punctuation such as "Ph.D.", "well-known" or "os.path" are
+  now checked against the dictionary first as a whole and then each part
+  individually.
+- A word next to a period or hyphen is also valid if the dictionary contains it
+  with that character attached, e.g., abbreviations like "etc." or elided
+  compound words like the German "Übungs-" in "Übungs- und Prüfungsaufgaben".
+
 * Version 2.11 (2026-09-26)
 
 - New command =jinx-occur= which lists all misspelled words in a separate buffer.

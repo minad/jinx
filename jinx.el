@@ -53,6 +53,7 @@
 (require 'compat)
 (eval-when-compile
   (require 'cl-lib)
+  (require 'rx)
   (require 'subr-x))
 
 ;;;; Customization
@@ -304,7 +305,8 @@ of a buffer.  Write a custom predicate instead, see `jinx--predicates'."
   (list #'jinx--face-excluded-p
         #'jinx--regexp-excluded-p
         #'jinx--property-excluded-p
-        #'jinx--word-valid-p)
+        #'jinx--word-valid-p
+        #'jinx--affixed-valid-p)
   "Predicate functions called at point with argument START.
 Predicate should return t if the word before point is valid.
 Predicate may return a position to skip forward.")
@@ -328,6 +330,43 @@ Predicate may return a position to skip forward.")
     (modify-syntax-entry '(#x1ee00 . #x1fbff) "_" st)  ;; Arabic Math. - Legacy Computing
     st)
   "Syntax table used during checking.")
+
+(defconst jinx--apostrophes '(?' ?’)
+  "Apostrophes, which can also be single quotes around words.")
+
+(defconst jinx--hyphens '(?- ?‐ ?‑)
+  "Hyphen-minus, hyphen and non-breaking hyphen.")
+
+(defconst jinx--inner-punctuation (cons ?. jinx--hyphens)
+  "Characters which join parts of a word such as \"Ph.D.\" or \"well-known\".")
+
+(defconst jinx--inner-punctuation-chars
+  ;; Quote the characters to prevent the special meaning of the basic
+  ;; hyphen.  Escaping other characters has no effect.
+  (mapconcat (lambda (c) (string ?\\ c)) jinx--inner-punctuation "")
+  "`jinx--inner-punctuation' as a set for `skip-chars-forward'.")
+
+(defconst jinx--outer-punctuation
+  (append jinx--apostrophes jinx--inner-punctuation)
+  "Punctuation marks to strip from the beginning and end of words.")
+
+(defconst jinx--word-regexp
+  (rx-to-string `(seq bow (+ word) (* (any ,@jinx--inner-punctuation) (+ word))) t)
+  "Regexp matching words, which may contain inner punctuation.")
+
+(defconst jinx--camel-regexp
+  (rx-let ((apostrophe (regexp (rx-to-string `(any ,@jinx--apostrophes) t)))
+           (suffix (* apostrophe (+ lower))))
+    (rx (or
+         ;; Acronyms like ID, HTML's or HTML in HTMLParser
+         (seq (group-n 1 (>= 2 upper)) suffix)
+         ;; Capitalized words like Word's or Case in camelCase
+         (seq upper (* lower) suffix)
+         ;; camel in camelCase, also words of scripts without letter case
+         (+ (not upper)))))
+  "Regexp matching the next part of a camelCase word.
+If the first group matches, it captures an acronym in a CamelCase word
+including the first letter of the next part.")
 
 (defvar jinx--select-keys
   "123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -399,23 +438,33 @@ Predicate may return a position to skip forward.")
         (looking-at jinx--exclude-regexp)
         (match-end 0)))))
 
-(defun jinx--face-excluded-p (pos)
-  "Return non-nil if face at POS is excluded via `jinx-exclude-faces'."
-  (let ((face (get-text-property pos 'face)))
-    (or
-     (and jinx--include-faces
-          (if (listp face)
-              (cl-loop for f in face never (memq f jinx--include-faces))
-            (not (memq face jinx--include-faces))))
-     (and jinx--exclude-faces
-          (if (listp face)
-              (cl-loop for f in face thereis (memq f jinx--exclude-faces))
-            (memq face jinx--exclude-faces))))))
+(defun jinx--face-excluded-p (start)
+  "Return non-nil if the word at START is excluded via `jinx-exclude-faces'.
+Check the first and last character, since the a word with multiple parts
+can have faces on only some of its parts and then we would not want to
+exclude it."
+  (cl-loop
+   for pos in (list start (1- (point)))
+   for face = (get-text-property pos 'face)
+   always
+   (or
+    (and jinx--include-faces
+         (if (listp face)
+             (cl-loop for f in face never (memq f jinx--include-faces))
+           (not (memq face jinx--include-faces))))
+    (and jinx--exclude-faces
+         (if (listp face)
+             (cl-loop for f in face thereis (memq f jinx--exclude-faces))
+           (memq face jinx--exclude-faces))))))
 
-(defun jinx--property-excluded-p (pos)
-  "Return non-nil if property at POS is excluded via `jinx-exclude-properties'."
+(defun jinx--property-excluded-p (start)
+  "Return non-nil if the word at START is excluded via `jinx-exclude-properties'.
+Check the first and last character, since the a word with multiple parts
+can have faces on only some of its parts and then we would not want to
+exclude it."
   (cl-loop for prop in jinx--exclude-properties
-           thereis (get-char-property pos prop)))
+           thereis (and (get-char-property start prop)
+                        (get-char-property (1- (point)) prop))))
 
 (defun jinx--read-only-p (pos)
   "Return non-nil if POS is read-only."
@@ -431,10 +480,29 @@ WORD can also be a position."
       (let (case-fold-search)
         (and (string-match-p "\\`[[:upper:]][[:lower:]]+\\'" word)
              (cl-loop for w in jinx--session-words
-                      thereis (and (string-equal-ignore-case word w)
-                                   (string-match-p "\\`[[:lower:]]+\\'" w)))))
+                      ;; Return a true boolean, since predicates
+                      ;; return integers as skip positions
+                      thereis (and (string-match-p "\\`[[:lower:]]+\\'" w)
+                                   (string-equal-ignore-case word w)))))
       (cl-loop for dict in jinx--dicts
                thereis (jinx--mod-check dict word))))
+
+(defun jinx--affixed-valid-p (start)
+  "Return non-nil if the word before point is valid with adjacent punctuation.
+The word starts at START and the punctuation is a period or a hyphen.
+Dictionaries contain abbreviations like \"etc.\" and parts of elided
+compound words like the German \"Übungs-\" in \"Übungs- und
+Prüfungsaufgaben\"."
+  (let ((word (buffer-substring-no-properties start (point)))
+        (after (char-after)))
+    (or (and (eq after ?.) (jinx--word-valid-p (concat word ".")))
+        ;; Runs of hyphens are dashes
+        (and (memq after jinx--hyphens)
+             (not (memq (char-after (1+ (point))) jinx--hyphens))
+             (jinx--word-valid-p (concat word "-")))
+        (and (memq (char-before start) jinx--hyphens)
+             (not (memq (char-before (1- start)) jinx--hyphens))
+             (jinx--word-valid-p (concat "-" word))))))
 
 ;;;; Internal functions
 
@@ -478,10 +546,117 @@ VISIBLE must be nil or t."
             (setq vfrom pto)))
         (setq start vto)))))
 
+(defun jinx--skip-word-chars (dir)
+  "Skip word constituents and inner punctuation in direction DIR (1 or -1)."
+  (if (> dir 0)
+      (while (or (> (skip-syntax-forward "w") 0)
+                 (> (skip-chars-forward jinx--inner-punctuation-chars) 0)))
+    (while (or (< (skip-syntax-backward "w") 0)
+               (< (skip-chars-backward jinx--inner-punctuation-chars) 0)))))
+
+(defun jinx--trim-region (start end)
+  "Trim punctuation marks from the ends of the region from START to END.
+Return the trimmed region bounds or nil if the trimmed region is empty."
+  (while (and (< start end) (memq (char-after start) jinx--outer-punctuation))
+    (incf start))
+  (while (and (< start end) (memq (char-before end) jinx--outer-punctuation))
+    (decf end))
+  (when (< start end)
+    (cons start end)))
+
+(defun jinx--next-word (limit)
+  "Search forward for the next word before LIMIT and return its bounds."
+  (let (word)
+    ;; Search for the next word (that is not just punctuation)
+    (while (and (not word) (re-search-forward jinx--word-regexp limit t))
+      (when-let* ((bounds (jinx--trim-region (match-beginning 0) (match-end 0))))
+        ;; Heuristically, if the word contains a period, a following
+        ;; period is most likely part of the word, for example in
+        ;; "i.e." and "Ph.D."
+        (when (and (eq (char-after (cdr bounds)) ?.)
+                   (string-search "." (buffer-substring-no-properties
+                                       (car bounds) (cdr bounds))))
+          (incf (cdr bounds)))
+        (setq word bounds)))
+    word))
+
+(defun jinx--valid-p (start end limit)
+  "Return non-nil if the word between START and END is valid.
+Call `jinx--predicates' with point at END.  Return the position where
+checking should continue, at least END and at most LIMIT."
+  (goto-char end)
+  (when-let* ((res (run-hook-wrapped
+                    'jinx--predicates
+                    (lambda (pred)
+                      (let ((res (funcall pred start)))
+                        ;; If the predicate skips only a prefix of the
+                        ;; word, skip the predicate instead, because
+                        ;; word parts are handled outside of this
+                        ;; function
+                        (and (not (and (integerp res) (< res end)))
+                             res))))))
+    (if (integerp res) (max end (min limit res)) end)))
+
+(defun jinx--word-parts (start end)
+  "Return bounds of the parts of the word between START and END.
+Split the word at inner punctuation and, if enabled, at camelCase."
+  (let (parts)
+    (goto-char start)
+    (while (re-search-forward "\\w+" end t)
+      (when-let* ((part (jinx--trim-region (match-beginning 0) (point))))
+        (if jinx--camel
+            ;; Add each camel-cased word as a separate part
+            (save-excursion
+              (pcase-let ((`(,part-start . ,part-end) part))
+                (goto-char part-start)
+                (while (re-search-forward jinx--camel-regexp part-end t)
+                  ;; If the first case matched and a lower case letter
+                  ;; follows, release the first letter of the next
+                  ;; word, but keep "HTML" whole
+                  (when (and (match-beginning 1)
+                             (looking-at-p "[[:lower:]]"))
+                    (backward-char))
+                  (push (cons (match-beginning 0) (point)) parts))))
+          (push part parts))))
+    (nreverse parts)))
+
+(defun jinx--misspelled-parts (start end limit)
+  "Return bounds of the misspelled parts of the word between START and END.
+A word is valid if it is valid as a whole, e.g., \"Ph.D.\", or if all
+its parts are valid, e.g., \"os.path\" or \"camelCase\".  A misspelled
+word with inner punctuation is returned as a whole.  Otherwise return
+its misspelled parts separately, e.g., for camel-case words.  Move point
+to the position where checking should continue, at most LIMIT."
+  (let* ((parts (jinx--word-parts start end))
+         ;; Check the word as a whole if it has multiple parts to
+         ;; accept compound words like "well-known"
+         (whole-pos (and (length> parts 1)
+                         (or (jinx--valid-p start end limit)
+                             ;; The final period may end the sentence
+                             ;; instead, see `jinx--next-word'
+                             (and (eq (char-before end) ?.)
+                                  (jinx--valid-p start (1- end) limit)))))
+         (pos (or whole-pos end))
+         misspelled)
+    (unless whole-pos
+      ;; Check each part separately
+      (pcase-dolist (`(,part-start . ,part-end) parts)
+        (if-let* ((part-pos (jinx--valid-p part-start part-end limit)))
+            (setq pos (max pos part-pos))
+          (push (cons part-start part-end) misspelled)))
+      ;; If a part of a word with inner punctuation is misspelled,
+      ;; mark the whole word as misspelled, for example "wel-known"
+      (when (and misspelled
+                 (cl-loop for i from start below end
+                          thereis (memq (char-after i) jinx--inner-punctuation)))
+        (setq misspelled (list (cons start end)))))
+    (goto-char pos)
+    (nreverse misspelled)))
+
 (defun jinx--check-region (start end &optional retry)
   "Check region between START and END.
-Optionally RETRY word at given position.  Return updated END
-position."
+Optionally, mark word at position RETRY to be re-checked later.  Return
+updated END position."
   (let (parse-sexp-lookup-properties case-fold-search retry-start retry-end)
     (with-silent-modifications
       (save-excursion
@@ -489,42 +664,19 @@ position."
           (with-syntax-table jinx--syntax-table
             ;; Ensure that region starts and ends at word boundaries
             (goto-char start)
-            (unless (looking-at-p "\\<")
-              (re-search-backward "\\<\\|^")
-              (setq start (match-beginning 0)))
+            (jinx--skip-word-chars -1)
+            (setq start (point))
             (goto-char end)
-            (unless (looking-at-p "\\>")
-              (re-search-forward "\\>\\|$")
-              (setq end (match-beginning 0)))
+            (jinx--skip-word-chars 1)
+            (setq end (point))
             (remove-overlays start end 'category 'jinx-overlay)
             (goto-char start)
-            (while (re-search-forward "\\<\\w+\\>" end t)
-              (let ((word-start (match-beginning 0))
-                    (word-end (match-end 0)))
-                ;; No quote or apostrophe at start or end
-                (while (and (< word-start word-end)
-                            (let ((c (char-after word-start)))
-                              (or (= c ?') (= c ?’))))
-                  (incf word-start))
-                (while (and (< word-start word-end)
-                            (let ((c (char-before word-end)))
-                              (or (= c ?') (= c ?’))))
-                  (decf word-end))
-                (while (< word-start word-end)
-                  (let ((subword-end word-end))
-                    (when jinx--camel
-                      (goto-char word-start)
-                      (when (looking-at "\\([[:upper:]]?[[:lower:]]+\\)\\(?:[[:upper:]][[:lower:]]+\\)+\\>")
-                        (setq subword-end (match-end 1))))
-                    (goto-char subword-end)
-                    (pcase (run-hook-with-args-until-success 'jinx--predicates word-start)
-                      ((and (pred integerp) skip)
-                       (goto-char (max subword-end (min end skip))))
-                      ('nil
-                       (if (and retry (<= word-start retry subword-end))
-                           (setq retry-start word-start retry-end subword-end retry nil)
-                         (overlay-put (make-overlay word-start subword-end) 'category 'jinx-overlay))))
-                    (setq word-start subword-end)))))
+            (while-let ((word (jinx--next-word end)))
+              (pcase-dolist (`(,word-start . ,word-end)
+                             (jinx--misspelled-parts (car word) (cdr word) end))
+                (if (and retry (<= word-start retry word-end))
+                    (setq retry-start word-start retry-end word-end retry nil)
+                  (overlay-put (make-overlay word-start word-end) 'category 'jinx-overlay))))
             (remove-list-of-text-properties start end '(jinx--pending))
             (when retry-start
               (put-text-property retry-start retry-end 'jinx--pending t))))))))
@@ -703,13 +855,20 @@ See `isearch-open-necessary-overlays' and `isearch-open-overlay-temporary'."
 
 (defun jinx--recheck-overlays ()
   "Recheck all overlays in buffer after a dictionary update."
-  (save-excursion
-    (without-restriction
-      (dolist (ov (overlays-in (point-min) (point-max)))
-        (when (eq (overlay-get ov 'category) 'jinx-overlay)
-          (goto-char (overlay-end ov))
-          (when (jinx--word-valid-p (overlay-start ov))
-            (delete-overlay ov)))))))
+  (let (parse-sexp-lookup-properties case-fold-search)
+    (save-excursion
+      (save-match-data
+        (without-restriction
+          (with-syntax-table jinx--syntax-table
+            (dolist (ov (overlays-in (point-min) (point-max)))
+              (when (eq (overlay-get ov 'category) 'jinx-overlay)
+                (let ((bounds (cons (overlay-start ov) (overlay-end ov))))
+                  ;; Recheck the whole surrounding word, since the
+                  ;; validity and the bounds of a part can depend on it
+                  (goto-char (car bounds))
+                  (pcase-let ((`(,start . ,end) (jinx--bounds-of-word)))
+                    (unless (member bounds (jinx--misspelled-parts start end end))
+                      (delete-overlay ov))))))))))))
 
 (defun jinx--correct-setup ()
   "Setup minibuffer for correction."
@@ -811,7 +970,10 @@ Optionally show prompt INFO and insert INITIAL input."
       (pcase (and (> len 0) (assq (aref choice 0) jinx--save-keys))
         (`(,key . ,fun)
          (funcall fun 'add key
-                  (if (> len 1) (substring-no-properties choice 1) word))
+                  ;; Save words like "os.pth." without the final period,
+                  ;; which may end the sentence, see `jinx--next-word'
+                  (string-remove-suffix
+                   "." (if (> len 1) (substring-no-properties choice 1) word)))
          (jinx--recheck-overlays))
         ((guard (not (equal choice word)))
          (jinx--correct-replace overlay choice)))
@@ -821,6 +983,13 @@ Optionally show prompt INFO and insert INITIAL input."
   "Replace OVERLAY with WORD."
   (when-let* ((start (overlay-start overlay))
               (end (overlay-end overlay)))
+    ;; Heuristically, if we marked a final period as part of an
+    ;; incorrect word but the correction does not contain a period,
+    ;; the period was actually the end of a sentence, for example in a
+    ;; sentence that ends in a misspelled name of a module such as
+    ;; "os.pth".  Therefore, keep the period in that case.
+    (when (and (eq (char-before end) ?.) (not (string-suffix-p "." word)))
+      (decf end))
     (undo-boundary)
     (delete-overlay overlay)
     (goto-char end)
@@ -868,15 +1037,25 @@ Optionally show prompt INFO and insert INITIAL input."
     (message "Jinx: No dictionaries available for %S" jinx-languages)))
 
 (defun jinx--bounds-of-word ()
-  "Return bounds of word at point."
+  "Return bounds of the word at point.
+If point is not at a word, return the previous or else the next word."
   (let (parse-sexp-lookup-properties case-fold-search)
     (save-excursion
       (save-match-data
         (with-syntax-table jinx--syntax-table
           (unless (looking-at-p "\\<")
             (re-search-backward "\\<" nil t))
-          (when (re-search-forward "\\<\\w+\\>" nil t)
-            (cons (match-beginning 0) (match-end 0))))))))
+          (let ((pt (point)))
+            ;; Find the start of a run of word characters or inner
+            ;; punctuation
+            (jinx--skip-word-chars -1)
+            ;; Find the word that contains point, because multiple
+            ;; words might be joined by dashes "---" or ellipses "..."
+            ;; that contain inner punctuation characters but do not
+            ;; join words
+            (cl-loop for word = (jinx--next-word nil)
+                     while word
+                     if (<= pt (cdr word)) return word)))))))
 
 (defun jinx--read-languages ()
   "Read languages via `completing-read-multiple'."
@@ -1105,6 +1284,11 @@ Optionally insert INITIAL input in the minibuffer."
                          (unwind-protect
                              (jinx--correct-overlay ov :initial initial)
                            (delete-overlay ov)))))
+       ;; Move to word boundary, since words may contain inner
+       ;; punctuation, which `forward-to-word' does not take into
+       ;; account, because punctuation is not a word in the syntax
+       ;; table.
+       (goto-char (if (< skip 0) start end))
        (forward-to-word skip)
        (when-let* ((bounds (jinx--bounds-of-word)))
          (setf (cons start end) bounds
@@ -1119,7 +1303,9 @@ to the word at point."
                 "Remove word: "
                 (pcase (jinx--bounds-of-word)
                   (`(,start . ,end)
-                   (buffer-substring-no-properties start end)))))
+                   ;; Words are saved without final period
+                   (string-remove-suffix
+                    "." (buffer-substring-no-properties start end))))))
          (_ (when (equal word "") (user-error "No input")))
          (actions
           (cl-loop for (key . fun) in jinx--save-keys nconc
